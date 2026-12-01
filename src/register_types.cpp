@@ -6,6 +6,7 @@
 #include "resonance_exit_pins.h"
 #include "resonance_fmod_bridge.h"
 #include "resonance_fmod_event_emitter.h"
+#include "resonance_fmod_source.h"
 #include "resonance_geometry.h"
 #include "resonance_geometry_asset.h"
 #include "resonance_listener.h"
@@ -43,6 +44,7 @@ void initialize_nexus_resonance_module(godot::ModuleInitializationLevel p_level)
         ClassDB::register_class<ResonanceStaticScene>();
         ClassDB::register_class<ResonanceListener>();
         ClassDB::register_class<ResonanceFmodEventEmitter>();
+        ClassDB::register_class<ResonanceFMODSource>();
         ClassDB::register_class<ResonanceCodaEventEmitter>();
         ClassDB::register_class<ResonanceProbeData>();
 

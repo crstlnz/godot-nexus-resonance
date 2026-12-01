@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="ResonanceFMODSource" inherits="Node3D" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../class.xsd">
+	<brief_description>
+		Lightweight Steam Audio simulation source for FMOD Studio events (without AudioStreamPlayer3D).
+	</brief_description>
+	<description>
+		Registers an [code]IPLSource[/code] in [ResonanceServer] and attaches it to the loaded [code]phonon_fmod[/code] plugin via [ResonanceFMODBridge].
+		Syncs world position and orientation every frame with zero heap allocations and exposes [method get_fmod_handle] to pass into the [code]Simulation Outputs Handle[/code] parameter of the Steam Audio Spatializer DSP in FMOD.
+	</description>
+	<methods>
+		<method name="register_source">
+			<return type="bool" />
+			<description>Creates the simulation source in [ResonanceServer] and registers it with [code]phonon_fmod[/code]. Returns true on success.</description>
+		</method>
+		<method name="unregister_source">
+			<return type="void" />
+			<description>Removes the source from [code]phonon_fmod[/code] and destroys its [ResonanceServer] handle.</description>
+		</method>
+		<method name="get_fmod_handle" qualifiers="const">
+			<return type="int" />
+			<description>Returns the integer handle for FMOD's Steam Audio Spatializer DSP [code]Simulation Outputs Handle[/code] parameter, or -1 if not registered.</description>
+		</method>
+		<method name="get_resonance_handle" qualifiers="const">
+			<return type="int" />
+			<description>Returns the internal [ResonanceServer] source handle, or -1 if not registered.</description>
+		</method>
+		<method name="is_registered" qualifiers="const">
+			<return type="bool" />
+			<description>Returns true when both the [ResonanceServer] source and [code]phonon_fmod[/code] handle are active.</description>
+		</method>
+		<method name="invalidate_handles_after_engine_reinit">
+			<return type="void" />
+			<description>Drops stale handles after a [ResonanceServer] reinit without releasing already-destroyed native handles.</description>
+		</method>
+		<method name="reload_source_after_reinit">
+			<return type="void" />
+			<description>Invalidates stale handles and re-registers the source if [member auto_register] is enabled.</description>
+		</method>
+	</methods>
+	<members>
+		<member name="auto_register" type="bool" setter="set_auto_register" getter="is_auto_register" default="true">
+			Automatically registers the source on tree entry (and lazily once [ResonanceServer] and [ResonanceFMODBridge] become active).
+		</member>
+		<member name="enable_occlusion" type="bool" setter="set_enable_occlusion" getter="is_enable_occlusion" default="true">
+			Enables direct-path occlusion simulation for this source.
+		</member>
+		<member name="enable_transmission" type="bool" setter="set_enable_transmission" getter="is_enable_transmission" default="true">
+			Enables sound transmission through occluding geometry.
+		</member>
+		<member name="enable_reflections" type="bool" setter="set_enable_reflections" getter="is_enable_reflections" default="false">
+			Enables per-source reflections simulation.
+		</member>
+		<member name="enable_pathing" type="bool" setter="set_enable_pathing" getter="is_enable_pathing" default="false">
+			Enables multi-path propagation simulation using baked pathing probes.
+		</member>
+		<member name="occlusion_type" type="int" setter="set_occlusion_type" getter="get_occlusion_type" default="-1">
+			Occlusion mode override (-1 = Use Global, 0 = Raycast, 1 = Volumetric).
+		</member>
+		<member name="occlusion_radius" type="float" setter="set_occlusion_radius" getter="get_occlusion_radius" default="1.0">
+			Volumetric occlusion sampling radius in meters.
+		</member>
+		<member name="occlusion_samples" type="int" setter="set_occlusion_samples" getter="get_occlusion_samples" default="64">
+			Number of samples used for volumetric occlusion.
+		</member>
+		<member name="air_absorption_enabled" type="bool" setter="set_air_absorption_enabled" getter="is_air_absorption_enabled" default="true">
+			Enables distance-based air absorption simulation.
+		</member>
+		<member name="directivity_enabled" type="bool" setter="set_directivity_enabled" getter="is_directivity_enabled" default="false">
+			Enables dipole directivity pattern simulation along the node's forward (-Z) axis.
+		</member>
+		<member name="directivity_weight" type="float" setter="set_directivity_weight" getter="get_directivity_weight" default="0.0">
+			Dipole directivity weight (0 = omnidirectional, 1 = dipole).
+		</member>
+		<member name="directivity_power" type="float" setter="set_directivity_power" getter="get_directivity_power" default="1.0">
+			Dipole directivity sharpness power (0 to 4).
+		</member>
+	</members>
+</class>

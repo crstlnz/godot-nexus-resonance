@@ -751,6 +751,7 @@ void ResonanceServer::tick(float delta) {
         idle_in.output_reverb_enabled = output_reverb_enabled.load(std::memory_order_acquire);
         idle_in.any_reflection_outputs = _any_source_has_reflection_outputs(tick_source_handles);
         idle_in.any_pathing_outputs = _any_source_has_pathing_outputs(tick_source_handles);
+        idle_in.fmod_bridge_active = fmod_bridge_active_.load(std::memory_order_acquire);
         if (resonance::phonon_worker_should_clear_idle_heavy_flags(idle_in)) {
             reflection_sim_heavy_requested.store(false, std::memory_order_release);
             pathing_sim_heavy_requested.store(false, std::memory_order_release);
@@ -883,6 +884,8 @@ IPLSceneType ResonanceServer::_tracer_type_for_mesh_operations() const {
 void ResonanceServer::_shutdown_steam_audio() {
     // Bump before the ids are recycled so players can tell their handles are stale.
     source_table_.bump_lifecycle_epoch();
+    fmod_bridge_active_.store(false, std::memory_order_release);
+    fmod_reverb_requested_ = false;
     _clear_physics_ray_excludes_state();
     godot_physics_bridge_.clear_world();
     if (!_ctx())

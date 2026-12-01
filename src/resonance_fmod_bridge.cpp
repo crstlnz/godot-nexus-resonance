@@ -1,11 +1,20 @@
 #include "resonance_fmod_bridge.h"
 #include "resonance_constants.h"
 #include "resonance_server.h"
+#include <atomic>
 #include <godot_cpp/core/class_db.hpp>
+#include <godot_cpp/core/error_macros.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
+#include <mutex>
 #include <string>
 
 #if defined(_WIN32) || defined(_WIN64)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #else
 #include <dlfcn.h>
@@ -13,7 +22,202 @@
 
 namespace godot {
 
+namespace {
+
+using FnIplFMODGetVersion = void(IPLCALL*)(unsigned int* major, unsigned int* minor, unsigned int* patch);
+using FnIplFMODInitialize = void(IPLCALL*)(IPLContext context);
+using FnIplFMODTerminate = void(IPLCALL*)();
+using FnIplFMODSetHRTF = void(IPLCALL*)(IPLHRTF hrtf);
+using FnIplFMODSetSimulationSettings = void(IPLCALL*)(IPLSimulationSettings simulationSettings);
+using FnIplFMODSetReverbSource = void(IPLCALL*)(IPLSource reverbSource);
+using FnIplFMODAddSource = IPLint32(IPLCALL*)(IPLSource source);
+using FnIplFMODRemoveSource = void(IPLCALL*)(IPLint32 handle);
+
+struct FMODBridgeState {
+    std::mutex mutex;
+    std::atomic<bool> active{false};
+    std::atomic<bool> symbols_loaded{false};
+
+    void* module_handle = nullptr; // Non-owning handle to phonon_fmod loaded by fmod-gdextension.
+    IPLContext bound_context = nullptr;
+
+    FnIplFMODGetVersion fn_get_version = nullptr;
+    FnIplFMODInitialize fn_initialize = nullptr;
+    FnIplFMODTerminate fn_terminate = nullptr;
+    FnIplFMODSetHRTF fn_set_hrtf = nullptr;
+    FnIplFMODSetSimulationSettings fn_set_simulation_settings = nullptr;
+    FnIplFMODSetReverbSource fn_set_reverb_source = nullptr;
+    FnIplFMODAddSource fn_add_source = nullptr;
+    FnIplFMODRemoveSource fn_remove_source = nullptr;
+};
+
+FMODBridgeState& bridge_state() {
+    static FMODBridgeState s_state;
+    return s_state;
+}
+
+void* resolve_symbol(void* module_handle, const char* name) {
+    if (!module_handle || !name)
+        return nullptr;
+#if defined(_WIN32) || defined(_WIN64)
+    return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(module_handle), name));
+#else
+    return dlsym(module_handle, name);
+#endif
+}
+
+void clear_symbol_table_locked(FMODBridgeState& state) {
+    state.module_handle = nullptr;
+    state.symbols_loaded.store(false, std::memory_order_release);
+    state.fn_get_version = nullptr;
+    state.fn_initialize = nullptr;
+    state.fn_terminate = nullptr;
+    state.fn_set_hrtf = nullptr;
+    state.fn_set_simulation_settings = nullptr;
+    state.fn_set_reverb_source = nullptr;
+    state.fn_add_source = nullptr;
+    state.fn_remove_source = nullptr;
+}
+
+bool load_phonon_fmod_symbols_locked(FMODBridgeState& state) {
+    if (state.symbols_loaded.load(std::memory_order_acquire) && state.module_handle != nullptr)
+        return true;
+
+    void* handle = nullptr;
+#if defined(_WIN32) || defined(_WIN64)
+    // Non-owning lookup: fmod-gdextension must have already loaded phonon_fmod.dll into this process.
+    handle = static_cast<void*>(GetModuleHandleA("phonon_fmod.dll"));
+    if (!handle) {
+        ERR_PRINT("ResonanceFMODBridge: phonon_fmod.dll is not loaded in the current process. Ensure fmod-gdextension initializes and loads phonon_fmod.dll before init_fmod_bridge().");
+        return false;
+    }
+#else
+    // Non-owning lookup via RTLD_NOLOAD: never loads a second copy from disk.
+#if defined(__APPLE__)
+    const char* plugin_names[] = {"libphonon_fmod.dylib", "phonon_fmod.dylib", "phonon_fmod", nullptr};
+    const char* candidate_dirs[] = {
+        resonance::kFmodPluginPathFmodOsx,
+        resonance::kFmodPluginPathFmodLib,
+        resonance::kFmodPluginPathNexusOsx,
+        nullptr};
+#else
+    const char* plugin_names[] = {"libphonon_fmod.so", "phonon_fmod.so", nullptr};
+    const char* candidate_dirs[] = {
+        resonance::kFmodPluginPathFmodLinux,
+        resonance::kFmodPluginPathFmodLib,
+        resonance::kFmodPluginPathNexusLinux,
+        nullptr};
+#endif
+    for (int i = 0; plugin_names[i] != nullptr && !handle; ++i) {
+        handle = dlopen(plugin_names[i], RTLD_NOLOAD | RTLD_LAZY);
+    }
+    for (int d = 0; candidate_dirs[d] != nullptr && !handle; ++d) {
+        for (int i = 0; plugin_names[i] != nullptr && !handle; ++i) {
+            std::string full = std::string(candidate_dirs[d]) + plugin_names[i];
+            handle = dlopen(full.c_str(), RTLD_NOLOAD | RTLD_LAZY);
+        }
+    }
+    if (!handle) {
+        ERR_PRINT("ResonanceFMODBridge: phonon_fmod shared library is not loaded in the current process (RTLD_NOLOAD failed). Ensure fmod-gdextension loads phonon_fmod before init_fmod_bridge().");
+        return false;
+    }
+#endif
+
+    state.module_handle = handle;
+    state.fn_get_version = reinterpret_cast<FnIplFMODGetVersion>(resolve_symbol(handle, "iplFMODGetVersion"));
+    state.fn_initialize = reinterpret_cast<FnIplFMODInitialize>(resolve_symbol(handle, "iplFMODInitialize"));
+    state.fn_terminate = reinterpret_cast<FnIplFMODTerminate>(resolve_symbol(handle, "iplFMODTerminate"));
+    state.fn_set_hrtf = reinterpret_cast<FnIplFMODSetHRTF>(resolve_symbol(handle, "iplFMODSetHRTF"));
+    state.fn_set_simulation_settings = reinterpret_cast<FnIplFMODSetSimulationSettings>(resolve_symbol(handle, "iplFMODSetSimulationSettings"));
+    state.fn_set_reverb_source = reinterpret_cast<FnIplFMODSetReverbSource>(resolve_symbol(handle, "iplFMODSetReverbSource"));
+    state.fn_add_source = reinterpret_cast<FnIplFMODAddSource>(resolve_symbol(handle, "iplFMODAddSource"));
+    state.fn_remove_source = reinterpret_cast<FnIplFMODRemoveSource>(resolve_symbol(handle, "iplFMODRemoveSource"));
+
+    if (!state.fn_initialize || !state.fn_terminate || !state.fn_set_hrtf ||
+        !state.fn_set_simulation_settings || !state.fn_set_reverb_source ||
+        !state.fn_add_source || !state.fn_remove_source) {
+        ERR_PRINT("ResonanceFMODBridge: Failed to resolve required Steam Audio FMOD symbols from loaded phonon_fmod module.");
+        clear_symbol_table_locked(state);
+        return false;
+    }
+
+    state.symbols_loaded.store(true, std::memory_order_release);
+    return true;
+}
+
+bool validate_fmod_plugin_version(const FMODBridgeState& state) {
+    if (!state.fn_get_version) {
+        WARN_PRINT("ResonanceFMODBridge: iplFMODGetVersion symbol not exported by phonon_fmod; skipping version check.");
+        return true;
+    }
+    unsigned int major = 0;
+    unsigned int minor = 0;
+    unsigned int patch = 0;
+    state.fn_get_version(&major, &minor, &patch);
+    if (major != STEAMAUDIO_VERSION_MAJOR) {
+        ERR_PRINT(vformat(
+            "ResonanceFMODBridge: Steam Audio major version mismatch! phonon_fmod is %d.%d.%d, ResonanceServer SDK is %d.%d.%d.",
+            static_cast<int64_t>(major), static_cast<int64_t>(minor), static_cast<int64_t>(patch),
+            static_cast<int64_t>(STEAMAUDIO_VERSION_MAJOR), static_cast<int64_t>(STEAMAUDIO_VERSION_MINOR),
+            static_cast<int64_t>(STEAMAUDIO_VERSION_PATCH)));
+        return false;
+    }
+    if (minor != STEAMAUDIO_VERSION_MINOR || patch != STEAMAUDIO_VERSION_PATCH) {
+        WARN_PRINT(vformat(
+            "ResonanceFMODBridge: Steam Audio version mismatch (phonon_fmod is %d.%d.%d, ResonanceServer SDK is %d.%d.%d).",
+            static_cast<int64_t>(major), static_cast<int64_t>(minor), static_cast<int64_t>(patch),
+            static_cast<int64_t>(STEAMAUDIO_VERSION_MAJOR), static_cast<int64_t>(STEAMAUDIO_VERSION_MINOR),
+            static_cast<int64_t>(STEAMAUDIO_VERSION_PATCH)));
+    }
+    return true;
+}
+
+bool apply_reverb_source_locked(FMODBridgeState& state, ResonanceServer* server) {
+    if (!state.fn_set_reverb_source || !server || !server->is_initialized())
+        return false;
+    server->ensure_fmod_reverb_source();
+    const int32_t reverb_handle = server->get_listener_reverb_source_handle();
+    if (reverb_handle < 0)
+        return false;
+    IPLSource reverb_src = server->get_source_from_handle(reverb_handle);
+    if (!reverb_src)
+        return false;
+    state.fn_set_reverb_source(reverb_src);
+    iplSourceRelease(&reverb_src);
+    return true;
+}
+
+int s_context_client_key = 0;
+
+void terminate_bridge_internal(bool from_context_cleanup) {
+    FMODBridgeState& state = bridge_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+
+    ResonanceServer* server = ResonanceServer::get_singleton();
+    if (!from_context_cleanup && server) {
+        server->unregister_ipl_context_client(&s_context_client_key);
+    }
+
+    if (state.active.load(std::memory_order_acquire) && state.fn_terminate) {
+        state.fn_terminate();
+    }
+    state.active.store(false, std::memory_order_release);
+    state.bound_context = nullptr;
+
+    if (server) {
+        server->set_fmod_bridge_active(false);
+    }
+    // Intentionally do NOT call FreeLibrary/dlclose: phonon_fmod is owned by fmod-gdextension.
+}
+
+} // namespace
+
 void ResonanceFMODBridge::_bind_methods() {
+    ClassDB::bind_method(D_METHOD("init_fmod_bridge"), &ResonanceFMODBridge::init_fmod_bridge);
+    ClassDB::bind_method(D_METHOD("terminate_fmod_bridge"), &ResonanceFMODBridge::terminate_fmod_bridge);
+    ClassDB::bind_method(D_METHOD("is_fmod_bridge_active"), &ResonanceFMODBridge::is_fmod_bridge_active);
+    ClassDB::bind_method(D_METHOD("sync_reverb_source"), &ResonanceFMODBridge::sync_reverb_source);
+
     ClassDB::bind_method(D_METHOD("init_bridge"), &ResonanceFMODBridge::init_bridge);
     ClassDB::bind_method(D_METHOD("shutdown_bridge"), &ResonanceFMODBridge::shutdown_bridge);
     ClassDB::bind_method(D_METHOD("rebind_after_reinit"), &ResonanceFMODBridge::rebind_after_reinit);
@@ -24,173 +228,136 @@ void ResonanceFMODBridge::_bind_methods() {
 }
 
 ResonanceFMODBridge::~ResonanceFMODBridge() {
-    shutdown_bridge();
+    if (owns_session_) {
+        terminate_fmod_bridge();
+    }
 }
 
-void* ResonanceFMODBridge::get_proc(const char* name) {
-#if defined(_WIN32) || defined(_WIN64)
-    return (void*)GetProcAddress((HMODULE)plugin_handle_, name);
-#else
-    return dlsym(plugin_handle_, name);
-#endif
+void ResonanceFMODBridge::ipl_context_cleanup_callback(void* /*userdata*/) {
+    terminate_bridge_internal(true);
 }
 
-bool ResonanceFMODBridge::load_plugin() {
-    if (plugin_handle_ != nullptr)
-        return true;
-
-#if defined(_WIN32) || defined(_WIN64)
-    const char* plugin_name = "phonon_fmod.dll";
-#elif defined(__APPLE__)
-    const char* plugin_name = "libphonon_fmod.dylib";
-#else
-    const char* plugin_name = "libphonon_fmod.so";
-#endif
-
-#if defined(_WIN32) || defined(_WIN64)
-    plugin_handle_ = LoadLibraryA(plugin_name);
-    if (!plugin_handle_) {
-        char path[resonance::kFmodPluginMaxModulePathLen];
-        if (GetModuleFileNameA(NULL, path, sizeof(path))) {
-            std::string dir(path);
-            size_t last = dir.find_last_of("/\\");
-            if (last != std::string::npos)
-                dir = dir.substr(0, last + 1);
-            plugin_handle_ = LoadLibraryA((dir + plugin_name).c_str());
-        }
-        if (!plugin_handle_) {
-            plugin_handle_ = LoadLibraryA((std::string(resonance::kFmodPluginPathWindows) + plugin_name).c_str());
-        }
-    }
-#else
-    plugin_handle_ = dlopen(plugin_name, RTLD_NOW);
-    if (!plugin_handle_) {
-#if defined(__APPLE__)
-        const char* paths[] = {
-            resonance::kFmodPluginPathNexusOsx,
-            resonance::kFmodPluginPathFmodOsx,
-            resonance::kFmodPluginPathFmodLib,
-            nullptr};
-#else
-        const char* paths[] = {
-            resonance::kFmodPluginPathNexusLinux,
-            resonance::kFmodPluginPathFmodLinux,
-            resonance::kFmodPluginPathFmodLib,
-            nullptr};
-#endif
-        for (int i = 0; paths[i]; i++) {
-            std::string full = std::string(paths[i]) + plugin_name;
-            plugin_handle_ = dlopen(full.c_str(), RTLD_NOW);
-            if (plugin_handle_)
-                break;
-        }
-    }
-#endif
-
-    if (!plugin_handle_)
-        return false;
-
-    fn_iplFMODInitialize_ = (void (*)(IPLContext))get_proc("iplFMODInitialize");
-    fn_iplFMODTerminate_ = (void (*)())get_proc("iplFMODTerminate");
-    fn_iplFMODSetHRTF_ = (void (*)(IPLHRTF))get_proc("iplFMODSetHRTF");
-    fn_iplFMODSetSimulationSettings_ = (void (*)(IPLSimulationSettings))get_proc("iplFMODSetSimulationSettings");
-    fn_iplFMODSetReverbSource_ = (void (*)(IPLSource))get_proc("iplFMODSetReverbSource");
-    fn_iplFMODAddSource_ = (int32_t(*)(IPLSource))get_proc("iplFMODAddSource");
-    fn_iplFMODRemoveSource_ = (void (*)(int32_t))get_proc("iplFMODRemoveSource");
-
-    if (!fn_iplFMODInitialize_ || !fn_iplFMODTerminate_ || !fn_iplFMODSetHRTF_ ||
-        !fn_iplFMODSetSimulationSettings_ || !fn_iplFMODSetReverbSource_ ||
-        !fn_iplFMODAddSource_ || !fn_iplFMODRemoveSource_) {
-        unload_plugin();
-        return false;
-    }
-    return true;
-}
-
-void ResonanceFMODBridge::unload_plugin() {
-    if (plugin_handle_) {
-#if defined(_WIN32) || defined(_WIN64)
-        FreeLibrary((HMODULE)plugin_handle_);
-#else
-        dlclose(plugin_handle_);
-#endif
-        plugin_handle_ = nullptr;
-    }
-    fn_iplFMODInitialize_ = nullptr;
-    fn_iplFMODTerminate_ = nullptr;
-    fn_iplFMODSetHRTF_ = nullptr;
-    fn_iplFMODSetSimulationSettings_ = nullptr;
-    fn_iplFMODSetReverbSource_ = nullptr;
-    fn_iplFMODAddSource_ = nullptr;
-    fn_iplFMODRemoveSource_ = nullptr;
-    initialized_ = false;
-}
-
-bool ResonanceFMODBridge::init_bridge() {
-    if (initialized_)
-        return true;
-
+bool ResonanceFMODBridge::init_fmod_bridge() {
     ResonanceServer* server = ResonanceServer::get_singleton();
     if (!server || !server->is_initialized()) {
-        UtilityFunctions::push_warning("ResonanceFMODBridge: ResonanceServer not initialized.");
+        ERR_PRINT("ResonanceFMODBridge: ResonanceServer is not initialized.");
         return false;
     }
 
-    if (!load_plugin()) {
-        UtilityFunctions::push_warning("ResonanceFMODBridge: Failed to load Steam Audio FMOD plugin. Ensure phonon_fmod.dll (or .so/.dylib) is in the FMOD plugin path.");
-        return false;
-    }
+    FMODBridgeState& state = bridge_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
 
     IPLContext ctx = server->get_context_handle();
     IPLHRTF hrtf = server->get_hrtf_handle();
     const IPLSimulationSettings* sim_settings = server->get_simulation_settings_for_fmod();
-    server->ensure_fmod_reverb_source();
-    IPLSource reverb_src = nullptr;
-    int32_t reverb_handle = server->get_listener_reverb_source_handle();
-    if (reverb_handle >= 0) {
-        reverb_src = server->get_source_from_handle(reverb_handle);
-    }
-
     if (!ctx || !hrtf || !sim_settings) {
-        if (reverb_src)
-            iplSourceRelease(&reverb_src);
-        UtilityFunctions::push_warning("ResonanceFMODBridge: ResonanceServer context, HRTF or simulation settings not ready.");
-        unload_plugin();
+        ERR_PRINT("ResonanceFMODBridge: ResonanceServer context, HRTF, or simulation settings not ready.");
         return false;
     }
 
-    fn_iplFMODInitialize_(ctx);
-    fn_iplFMODSetHRTF_(hrtf);
-    fn_iplFMODSetSimulationSettings_(*sim_settings);
-    if (reverb_src) {
-        fn_iplFMODSetReverbSource_(reverb_src);
-        iplSourceRelease(&reverb_src);
+    if (state.active.load(std::memory_order_acquire) && state.bound_context == ctx) {
+        owns_session_ = true;
+        return true;
     }
 
-    initialized_ = true;
-    UtilityFunctions::print_rich("[color=cyan]ResonanceFMODBridge:[/color] Initialized. Steam Audio FMOD plugins can use Nexus Resonance context.");
+    if (!load_phonon_fmod_symbols_locked(state)) {
+        return false;
+    }
+
+    if (!validate_fmod_plugin_version(state)) {
+        return false;
+    }
+
+    if (state.active.load(std::memory_order_acquire) && state.fn_terminate) {
+        state.fn_terminate();
+        state.active.store(false, std::memory_order_release);
+        state.bound_context = nullptr;
+    }
+
+    state.fn_initialize(ctx);
+    state.fn_set_hrtf(hrtf);
+    state.fn_set_simulation_settings(*sim_settings);
+    apply_reverb_source_locked(state, server);
+
+    state.bound_context = ctx;
+    state.active.store(true, std::memory_order_release);
+    owns_session_ = true;
+
+    server->register_ipl_context_client(&s_context_client_key, &ResonanceFMODBridge::ipl_context_cleanup_callback);
+    server->set_fmod_bridge_active(true);
+
+    UtilityFunctions::print_rich("[color=cyan]ResonanceFMODBridge:[/color] Initialized via loaded phonon_fmod module.");
     return true;
 }
 
+void ResonanceFMODBridge::terminate_fmod_bridge() {
+    owns_session_ = false;
+    terminate_bridge_internal(false);
+}
+
+bool ResonanceFMODBridge::is_fmod_bridge_active() const {
+    return is_bridge_active_static();
+}
+
+bool ResonanceFMODBridge::sync_reverb_source() {
+    FMODBridgeState& state = bridge_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (!state.active.load(std::memory_order_acquire))
+        return false;
+    return apply_reverb_source_locked(state, ResonanceServer::get_singleton());
+}
+
+bool ResonanceFMODBridge::init_bridge() {
+    return init_fmod_bridge();
+}
+
 void ResonanceFMODBridge::shutdown_bridge() {
-    if (initialized_ && fn_iplFMODTerminate_) {
-        fn_iplFMODTerminate_();
-    }
-    initialized_ = false;
-    unload_plugin();
+    terminate_fmod_bridge();
 }
 
 bool ResonanceFMODBridge::rebind_after_reinit() {
-    // A reinit destroys the IPLContext that iplFMODInitialize retained. The library stays loaded.
-    if (initialized_ && fn_iplFMODTerminate_) {
-        fn_iplFMODTerminate_();
-        initialized_ = false;
-    }
-    return init_bridge();
+    terminate_fmod_bridge();
+    return init_fmod_bridge();
+}
+
+bool ResonanceFMODBridge::is_bridge_loaded() const {
+    return is_bridge_loaded_static();
+}
+
+bool ResonanceFMODBridge::is_bridge_initialized() const {
+    return is_fmod_bridge_active();
+}
+
+bool ResonanceFMODBridge::is_bridge_active_static() {
+    return bridge_state().active.load(std::memory_order_acquire);
+}
+
+bool ResonanceFMODBridge::is_bridge_loaded_static() {
+    return bridge_state().symbols_loaded.load(std::memory_order_acquire);
+}
+
+int32_t ResonanceFMODBridge::add_source(IPLSource source) {
+    if (!source)
+        return -1;
+    FMODBridgeState& state = bridge_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (!state.active.load(std::memory_order_acquire) || !state.fn_add_source)
+        return -1;
+    return static_cast<int32_t>(state.fn_add_source(source));
+}
+
+void ResonanceFMODBridge::remove_source(int32_t handle) {
+    if (handle < 0)
+        return;
+    FMODBridgeState& state = bridge_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (!state.active.load(std::memory_order_acquire) || !state.fn_remove_source)
+        return;
+    state.fn_remove_source(static_cast<IPLint32>(handle));
 }
 
 int32_t ResonanceFMODBridge::add_fmod_source(int32_t resonance_source_handle) {
-    if (!initialized_ || !fn_iplFMODAddSource_ || resonance_source_handle < 0)
+    if (!is_bridge_active_static() || resonance_source_handle < 0)
         return -1;
 
     ResonanceServer* server = ResonanceServer::get_singleton();
@@ -201,15 +368,13 @@ int32_t ResonanceFMODBridge::add_fmod_source(int32_t resonance_source_handle) {
     if (!src)
         return -1;
 
-    int32_t handle = fn_iplFMODAddSource_(src);
+    const int32_t handle = add_source(src);
     iplSourceRelease(&src);
     return handle;
 }
 
 void ResonanceFMODBridge::remove_fmod_source(int32_t fmod_handle) {
-    if (initialized_ && fn_iplFMODRemoveSource_ && fmod_handle >= 0) {
-        fn_iplFMODRemoveSource_(fmod_handle);
-    }
+    remove_source(fmod_handle);
 }
 
 } // namespace godot

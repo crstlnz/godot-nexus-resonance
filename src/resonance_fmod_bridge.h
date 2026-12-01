@@ -1,13 +1,15 @@
 #ifndef RESONANCE_FMOD_BRIDGE_H
 #define RESONANCE_FMOD_BRIDGE_H
 
+#include <cstdint>
 #include <godot_cpp/classes/object.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <phonon.h>
 
 namespace godot {
 
-// Loads the Steam Audio FMOD plugin and hands it the ResonanceServer context.
+/// Bridges ResonanceServer's Steam Audio state (IPLContext, IPLHRTF, IPLSimulationSettings, reverb source)
+/// to an already-loaded phonon_fmod plugin owned by fmod-gdextension via non-owning dynamic symbol lookup.
 class ResonanceFMODBridge : public Object {
     GDCLASS(ResonanceFMODBridge, Object)
 
@@ -18,37 +20,33 @@ class ResonanceFMODBridge : public Object {
     ResonanceFMODBridge(const ResonanceFMODBridge&) = delete;
     ResonanceFMODBridge(ResonanceFMODBridge&&) = delete;
 
+    /// Primary GDScript API.
+    bool init_fmod_bridge();
+    void terminate_fmod_bridge();
+    bool is_fmod_bridge_active() const;
+    bool sync_reverb_source();
+
+    /// Upstream-compatible aliases for ResonanceFMODBridgeScript / ResonanceRuntime.
     bool init_bridge();
     void shutdown_bridge();
-    /// After a ResonanceServer reinit: re-initializes with the new IPLContext without unloading the plugin.
+    /// After a ResonanceServer reinit: terminates and re-initializes against the new IPLContext.
     bool rebind_after_reinit();
-    bool is_bridge_loaded() const { return plugin_handle_ != nullptr; }
-    bool is_bridge_initialized() const { return initialized_; }
+    bool is_bridge_loaded() const;
+    bool is_bridge_initialized() const;
 
     int32_t add_fmod_source(int32_t resonance_source_handle);
     void remove_fmod_source(int32_t fmod_handle);
 
+    /// Internal C++ helpers for ResonanceFMODSource (process-wide non-owning bridge state).
+    static int32_t add_source(IPLSource source);
+    static void remove_source(int32_t handle);
+    static bool is_bridge_active_static();
+    static bool is_bridge_loaded_static();
+
   private:
-#if defined(_WIN32) || defined(_WIN64)
-    void* plugin_handle_ = nullptr; // HMODULE
-#else
-    void* plugin_handle_ = nullptr; // dlopen handle
-#endif
+    bool owns_session_ = false;
 
-    bool initialized_ = false;
-
-    void (*fn_iplFMODInitialize_)(IPLContext) = nullptr;
-    void (*fn_iplFMODTerminate_)() = nullptr;
-    void (*fn_iplFMODSetHRTF_)(IPLHRTF) = nullptr;
-    void (*fn_iplFMODSetSimulationSettings_)(IPLSimulationSettings) = nullptr;
-    void (*fn_iplFMODSetReverbSource_)(IPLSource) = nullptr;
-    int32_t (*fn_iplFMODAddSource_)(IPLSource) = nullptr;
-    void (*fn_iplFMODRemoveSource_)(int32_t) = nullptr;
-
-    bool load_plugin();
-    void unload_plugin();
-    void* get_proc(const char* name);
-
+    static void ipl_context_cleanup_callback(void* userdata);
     static void _bind_methods();
 };
 

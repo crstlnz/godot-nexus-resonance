@@ -174,6 +174,7 @@ bool ResonanceServer::_phonon_worker_tick_has_work(bool run_direct_scheduled, bo
     in.any_direct_outputs = _any_source_has_direct_outputs(handles);
     in.any_reflection_outputs = _any_source_has_reflection_outputs(handles);
     in.any_pathing_outputs = _any_source_has_pathing_outputs(handles);
+    in.fmod_bridge_active = fmod_bridge_active_.load(std::memory_order_acquire);
     return resonance::phonon_worker_tick_has_work(in);
 }
 
@@ -419,7 +420,7 @@ ResonanceServer::ReflectionsPassRequest ResonanceServer::_run_direct_pass(resona
         return {};
     }
 
-    if (any_direct_outputs) {
+    if (any_direct_outputs || fmod_bridge_active_.load(std::memory_order_acquire)) {
         IPLSimulationSharedInputs inputs{};
         inputs.listener = current_listener;
         iplSimulatorSetSharedInputs(simulator, IPL_SIMULATIONFLAGS_DIRECT, &inputs);
@@ -521,7 +522,7 @@ void ResonanceServer::_run_reflections_pass_locked(resonance::SimulationAccess a
     inputs.pathingVisCallback = (pathing_enabled && debug_pathing.load(std::memory_order_acquire)) ? _pathing_vis_callback : nullptr;
     inputs.pathingUserData = (pathing_enabled && debug_pathing.load(std::memory_order_acquire)) ? static_cast<void*>(this) : nullptr;
     IPLSimulationFlags sim_flags = static_cast<IPLSimulationFlags>(0);
-    if (shared_reflections)
+    if (shared_reflections || (fmod_bridge_active_.load(std::memory_order_acquire) && output_reverb))
         sim_flags = static_cast<IPLSimulationFlags>(sim_flags | IPL_SIMULATIONFLAGS_REFLECTIONS);
     if (shared_pathing)
         sim_flags = static_cast<IPLSimulationFlags>(sim_flags | IPL_SIMULATIONFLAGS_PATHING);

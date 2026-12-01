@@ -389,6 +389,7 @@ class ResonanceServer : public Object {
     std::atomic<bool> listener_reverb_enabled_{false};
     int listener_reverb_type_ = resonance::kListenerReverbRealtime;
     bool fmod_reverb_requested_ = false;
+    std::atomic<bool> fmod_bridge_active_{false};
     void _sync_listener_reverb_source();
     int32_t _capped_source_count() const;
     void _push_listener_reverb_source_pose();
@@ -935,6 +936,8 @@ class ResonanceServer : public Object {
     void set_listener_reverb(bool enabled, int reverb_type);
     /// Keeps the listener reverb source alive for iplFMODSetReverbSource.
     void ensure_fmod_reverb_source();
+    void set_fmod_bridge_active(bool active) { fmod_bridge_active_.store(active, std::memory_order_release); }
+    bool is_fmod_bridge_active() const { return fmod_bridge_active_.load(std::memory_order_acquire); }
     /// Null while uninitialized.
     const IPLSimulationSettings* get_simulation_settings_for_fmod() const { return _ctx() ? &simulation_settings : nullptr; }
     IPLSceneType get_scene_type() const { return steam_audio_context_ ? steam_audio_context_->get_scene_type() : IPL_SCENETYPE_DEFAULT; }

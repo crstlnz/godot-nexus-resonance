@@ -20,6 +20,7 @@ struct PhononWorkerTickInputs {
     bool any_direct_outputs = false;
     bool any_reflection_outputs = false;
     bool any_pathing_outputs = false;
+    bool fmod_bridge_active = false;
 };
 
 /// After lifecycle drain or SetInputs flush, force one direct pass when sources need direct output.
@@ -77,7 +78,7 @@ inline bool phonon_worker_tick_has_work(const PhononWorkerTickInputs& in) {
         return true;
     if (in.run_pathing_heavy && gated_path)
         return true;
-    if (in.run_direct_scheduled && in.any_direct_outputs)
+    if (in.run_direct_scheduled && (in.any_direct_outputs || in.fmod_bridge_active))
         return true;
 
     return false;
